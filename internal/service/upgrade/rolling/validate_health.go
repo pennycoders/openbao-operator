@@ -120,33 +120,31 @@ func (m *Manager) voterHealth(ctx context.Context, logger logr.Logger, cluster *
 	return true, active, nil
 }
 
-func (m *Manager) podHealthy(ctx context.Context, logger logr.Logger, cluster *openbaov1alpha1.OpenBaoCluster, podName string) (bool, error) {
+// podHealthy returns a wait until the Pod answers as healthy. A client that
+// cannot be created is a hard error.
+func (m *Manager) podHealthy(ctx context.Context, cluster *openbaov1alpha1.OpenBaoCluster, podName string) error {
 	caCert, err := openbaotls.LoadClusterTrustBundle(ctx, m.client, cluster)
 	if err != nil {
-		logger.V(1).Info("CA certificate not available yet while checking Pod health", "pod", podName, "error", err)
-		return false, nil
+		return fmt.Errorf("%w: load the CA certificate to check Pod %s: %w", portworkload.ErrVoterRolloutWaiting, podName, err)
 	}
 
 	apiClient, err := raftops.NewClusterPodClient(cluster, podName, caCert, m.clientFactory)
 	if err != nil {
+		err = fmt.Errorf("failed to create OpenBao client for health check on pod %s: %w", podName, err)
 		if operatorerrors.IsTransientConnection(err) {
-			logger.V(1).Info("Transient connection error creating client while checking Pod health", "pod", podName, "error", err)
-			return false, nil
+			return portworkload.HoldVoterRollout(err)
 		}
-		return false, fmt.Errorf("failed to create OpenBao client for health check on pod %s: %w", podName, err)
+		return err
 	}
 
 	healthy, err := apiClient.IsHealthy(ctx)
 	if err != nil {
-		logger.V(1).Info("Health check error for voter", "pod", podName, "error", err)
-		return false, nil
+		return fmt.Errorf("%w: OpenBao health check on Pod %s: %w", portworkload.ErrVoterRolloutWaiting, podName, err)
 	}
 	if !healthy {
-		logger.V(1).Info("Waiting for pod health on voter", "pod", podName)
-		return false, nil
+		return fmt.Errorf("%w: OpenBao on Pod %s is not healthy", portworkload.ErrVoterRolloutWaiting, podName)
 	}
-
-	return true, nil
+	return nil
 }
 
 func transientClusterState(reason string, err error) error {

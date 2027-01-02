@@ -59,3 +59,20 @@ func TestDeleteVoterFences(t *testing.T) {
 		})
 	}
 }
+
+func TestReadStatefulSetPodReportsMissingPod(t *testing.T) {
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "test", UID: "set"}}
+	_, err := ReadStatefulSetPod(t.Context(), fake.NewClientBuilder().Build(), sts, "example-2")
+	require.ErrorIs(t, err, portworkload.ErrPodNotReady)
+	require.ErrorContains(t, err, "example-2")
+	require.True(t, apierrors.IsNotFound(err))
+
+	denied := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return apierrors.NewServiceUnavailable("API server restarting")
+		},
+	}).Build()
+	_, err = ReadStatefulSetPod(t.Context(), denied, sts, "example-2")
+	require.True(t, apierrors.IsServiceUnavailable(err))
+	require.NotErrorIs(t, err, portworkload.ErrPodNotReady, "a failed read says nothing about the Pod")
+}

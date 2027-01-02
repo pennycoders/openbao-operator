@@ -3,6 +3,7 @@ package openbaocluster
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
@@ -206,11 +207,11 @@ func (p *poolPublication) publishUpgrade(
 			return p.reconcileReadPool(ctx, logger, current)
 		}
 		if p.voters.spec.BeforePublish == nil {
-			return recon.Result{}, portworkload.ErrVoterRolloutWaiting
+			return recon.Result{}, fmt.Errorf("%w: the voter publication has no authorization check", portworkload.ErrVoterRolloutWaiting)
 		}
 		return recon.Result{}, p.workload.Reconcile(ctx, logger, current, p.configContent, p.voters.spec)
 	}
-	return recon.Result{}, portworkload.ErrVoterRolloutWaiting
+	return recon.Result{}, fmt.Errorf("%w: no accepted upgrade owns the publication", portworkload.ErrVoterRolloutWaiting)
 }
 
 func (p *poolPublication) publish(

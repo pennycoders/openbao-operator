@@ -113,7 +113,7 @@ func (m *Manager) confirmPoolSnapshot(ctx context.Context, observed *appsv1.Stat
 		return err
 	}
 	if live.UID != observed.UID || live.ResourceVersion != observed.ResourceVersion || live.DeletionTimestamp != nil {
-		return portworkload.ErrVoterRolloutWaiting
+		return fmt.Errorf("%w: StatefulSet %s changed during the rollout checks", portworkload.ErrVoterRolloutWaiting, observed.Name)
 	}
 	return nil
 }

@@ -287,7 +287,20 @@ and voter count. The operator can apply the correction and replace the unavailab
 ## Recover a held rolling failure
 
 The operator marks a rolling upgrade as failed when `status.upgrade.failure.reason` contains a
-non-whitespace character. Fix the reported cause, then set `spec.upgrade.requests.retry` to a new value.
+non-whitespace character. If the readiness deadline passes, `status.upgrade.failure.message` names the check
+that still held the upgrade.
+
+| Failure reason | Cause | Action |
+| --- | --- | --- |
+| `PodNotReady` | A voter or read replica Pod was missing, terminating or not Ready at the deadline | Check the Pod or StatefulSet named in the message. Inspect the Pod's events and logs, then correct the image, configuration or scheduling. |
+| `UpgradeTimeout` | Another check held the upgrade at the deadline, such as Raft catch-up, an OpenBao health check or a changed request | Fix the check named in the message. If the message names none, nothing else held that pass. Request a retry. |
+
+For `StepDownFailed` and `StepDownTimeout`, see
+[Transfer leadership before replacing the leader](#transfer-leadership-before-replacing-the-leader).
+Before the deadline, the controller log reports the current check with the message
+`Waiting for the authorized workload`.
+
+Fix the reported cause, then set `spec.upgrade.requests.retry` to a new value.
 The following command uses the current UTC time for the request.
 
 {{< command label="apply" title="Retry a rolling upgrade" >}}

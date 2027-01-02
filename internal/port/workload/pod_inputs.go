@@ -1,6 +1,7 @@
 package workload
 
 import (
+	"fmt"
 	"slices"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -52,6 +53,19 @@ func ReadyWithPublishedConfig(sts *appsv1.StatefulSet, pod *corev1.Pod) bool {
 	}
 	return consumesConfig(template.Spec.InitContainers, pod.Spec.InitContainers, constants.ContainerConfigInit) &&
 		consumesConfig(template.Spec.Containers, pod.Spec.Containers, constants.ContainerBao)
+}
+
+// RequireReadyWithPublishedConfig separates a Pod that is not Ready from a
+// Ready Pod that runs something other than the publication.
+func RequireReadyWithPublishedConfig(sts *appsv1.StatefulSet, pod *corev1.Pod) error {
+	switch {
+	case ReadyWithPublishedConfig(sts, pod):
+		return nil
+	case !PodReady(pod) || pod.DeletionTimestamp != nil:
+		return WaitForPod(pod.Name)
+	default:
+		return fmt.Errorf("%w: Pod %s does not run the published revision and configuration", ErrVoterRolloutWaiting, pod.Name)
+	}
 }
 
 // Follow the source projection through the renderer's output directory to

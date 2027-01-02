@@ -65,19 +65,22 @@ func (m *Manager) ReconcileVoterPublicationReadiness(ctx context.Context, logger
 // source revision. Publication alone does not authorize a deletion.
 func (m *Manager) reconcileCorrectionReadiness(ctx context.Context, logger logr.Logger, cluster *openbaov1alpha1.OpenBaoCluster, sts *appsv1.StatefulSet) error {
 	if !observedVoterRevision(sts) {
-		return portworkload.ErrVoterRolloutWaiting
+		return fmt.Errorf("%w: Kubernetes has not observed the published template of StatefulSet %s", portworkload.ErrVoterRolloutWaiting, sts.Name)
 	}
 	action := voterDisruption{mixed: true}
 	for ordinal := range *sts.Spec.Replicas {
 		pod, err := resourceapply.ReadStatefulSetPod(ctx, m.reader, sts, fmt.Sprintf("%s-%d", sts.Name, ordinal))
-		if err != nil || pod.DeletionTimestamp != nil || pod.Labels[appsv1.StatefulSetRevisionLabel] == "" {
-			return portworkload.ErrVoterRolloutWaiting
+		if err != nil {
+			return portworkload.HoldVoterRollout(err)
+		}
+		if pod.DeletionTimestamp != nil || pod.Labels[appsv1.StatefulSetRevisionLabel] == "" {
+			return portworkload.WaitForPod(pod.Name)
 		}
 		if portworkload.PodReady(pod) {
 			continue
 		}
 		if action.replacing {
-			return portworkload.ErrVoterRolloutWaiting
+			return portworkload.WaitForPod(action.target + " and " + pod.Name)
 		}
 		leader := false
 		action.target, action.targetUID, action.replacing, action.expectedLeader = pod.Name, string(pod.UID), true, &leader
@@ -137,8 +140,11 @@ func (m *Manager) reconcileDisruptionReadiness(ctx context.Context, logger logr.
 		return fmt.Errorf("%w: StatefulSet changed during Raft observation", portworkload.ErrVoterRolloutWaiting)
 	}
 	confirmedPods, err := observeVoterPods(ctx, reader, live, action)
-	if err != nil || rolloutDigest(confirmedPods) != rolloutDigest(pods) {
-		return resetVoterObservation(ctx, c, live, fmt.Errorf("voter Pod identities or readiness changed during Raft observation"))
+	if err == nil && rolloutDigest(confirmedPods) != rolloutDigest(pods) {
+		err = fmt.Errorf("voter Pod identities or readiness changed during Raft observation")
+	}
+	if err != nil {
+		return resetVoterObservation(ctx, c, live, err)
 	}
 	return reconcileVoterProgress(ctx, c, live, contextKey, health)
 }
@@ -256,7 +262,7 @@ func (action voterDisruption) observePod(pod *corev1.Pod) (voterPodObservation, 
 	}
 	observation, ready := observeVoterReadiness(pod)
 	if (pod.Name != action.target || !action.replacing) && (!ready || pod.DeletionTimestamp != nil) {
-		return voterPodObservation{}, fmt.Errorf("waiting for voter Pod %s readiness", pod.Name)
+		return voterPodObservation{}, fmt.Errorf("%w: %s", portworkload.ErrPodNotReady, pod.Name)
 	}
 	return observation, nil
 }
@@ -327,5 +333,5 @@ func resetVoterObservation(ctx context.Context, c client.Client, sts *appsv1.Sta
 			return err
 		}
 	}
-	return fmt.Errorf("%w: %w", portworkload.ErrVoterRolloutWaiting, reason)
+	return portworkload.HoldVoterRollout(reason)
 }

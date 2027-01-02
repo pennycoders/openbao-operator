@@ -11,7 +11,6 @@ import (
 
 	api "github.com/kubebao/openbao-operator/api/v1alpha1"
 	"github.com/kubebao/openbao-operator/internal/platform/constants"
-	"github.com/kubebao/openbao-operator/internal/platform/resourceapply"
 	"github.com/kubebao/openbao-operator/internal/platform/resourceidentity"
 	portworkload "github.com/kubebao/openbao-operator/internal/port/workload"
 )
@@ -30,12 +29,15 @@ func (m *Manager) reconcileReaders(ctx context.Context, logger logr.Logger, c *a
 	if actual == in.ReaderTarget {
 		if in.ReaderUID == "" && sts.UID != "" && sts.Annotations[constants.AnnotationPoolAttempt] == c.Status.Upgrade.ExecutionID {
 			in.ReaderUID = string(sts.UID)
-			return portworkload.ErrVoterRolloutWaiting
+			return fmt.Errorf("%w: recorded the new reader StatefulSet %s", portworkload.ErrVoterRolloutWaiting, sts.Name)
 		}
-		return m.verifyReaders(ctx, logger, c, sts)
+		return m.verifyReaders(ctx, c, sts)
 	}
-	if string(sts.UID) != in.ReaderUID || actual != in.ReaderSource || m.candidate.PublishReaders == nil {
-		return portworkload.ErrVoterRolloutWaiting
+	if string(sts.UID) != in.ReaderUID || actual != in.ReaderSource {
+		return fmt.Errorf("%w: the reader StatefulSet is not the one this upgrade accepted", portworkload.ErrVoterRolloutWaiting)
+	}
+	if m.candidate.PublishReaders == nil {
+		return fmt.Errorf("%w: the workload has not prepared the reader publication", portworkload.ErrVoterRolloutWaiting)
 	}
 	live, err := m.liveAuthorization(ctx, c)
 	if err != nil {
@@ -44,12 +46,12 @@ func (m *Manager) reconcileReaders(ctx context.Context, logger logr.Logger, c *a
 	if _, err := m.candidate.PublishReaders(ctx, logger, live); err != nil {
 		return err
 	}
-	return portworkload.ErrVoterRolloutWaiting
+	return fmt.Errorf("%w: published the accepted reader template", portworkload.ErrVoterRolloutWaiting)
 }
 
 // A voter recheck can only observe the readers. It must never publish a
 // template or adopt a new StatefulSet while authorizing a disruption.
-func (m *Manager) checkPublishedReaders(ctx context.Context, logger logr.Logger, c *api.OpenBaoCluster) error {
+func (m *Manager) checkPublishedReaders(ctx context.Context, c *api.OpenBaoCluster) error {
 	in := portworkload.Transition(c)
 	if in.ReadReplicas == 0 {
 		return nil
@@ -59,9 +61,9 @@ func (m *Manager) checkPublishedReaders(ctx context.Context, logger logr.Logger,
 		return err
 	}
 	if actual != in.ReaderTarget {
-		return portworkload.ErrVoterRolloutWaiting
+		return fmt.Errorf("%w: the reader StatefulSet does not have the accepted template", portworkload.ErrVoterRolloutWaiting)
 	}
-	return m.verifyReaders(ctx, logger, c, sts)
+	return m.verifyReaders(ctx, c, sts)
 }
 
 func (m *Manager) readReaderPublication(ctx context.Context, c *api.OpenBaoCluster) (*appsv1.StatefulSet, string, error) {
@@ -74,40 +76,51 @@ func (m *Manager) readReaderPublication(ctx context.Context, c *api.OpenBaoClust
 		return nil, "", err
 	}
 	if !portworkload.IsReaderSet(c, sts) || sts.Spec.UpdateStrategy.Type != appsv1.RollingUpdateStatefulSetStrategyType {
-		return nil, "", portworkload.ErrVoterRolloutWaiting
+		return nil, "", fmt.Errorf("%w: StatefulSet %s is not a reader pool with rolling updates", portworkload.ErrVoterRolloutWaiting, sts.Name)
 	}
 	actual, err := portworkload.RollingTarget(sts)
 	return sts, actual, err
 }
 
 // Verify the original set, the mounted bytes and each ready, healthy reader.
-func (m *Manager) verifyReaders(ctx context.Context, logger logr.Logger, c *api.OpenBaoCluster, sts *appsv1.StatefulSet) error {
+func (m *Manager) verifyReaders(ctx context.Context, c *api.OpenBaoCluster, sts *appsv1.StatefulSet) error {
 	in := portworkload.Transition(c)
-	if string(sts.UID) != in.ReaderUID || !poolConverged(sts, in.ReadReplicas) || !portworkload.CurrentReplicasReady(sts) || portworkload.VoterPartition(sts) != 0 ||
+	if string(sts.UID) != in.ReaderUID || portworkload.VoterPartition(sts) != 0 ||
 		portworkload.OpenBaoContainerImage(&sts.Spec.Template.Spec) != in.ResolvedImage {
-		return portworkload.ErrVoterRolloutWaiting
+		return fmt.Errorf("%w: StatefulSet %s is not the accepted reader publication", portworkload.ErrVoterRolloutWaiting, sts.Name)
+	}
+	if sts.Status.ReadyReplicas < in.ReadReplicas {
+		return fmt.Errorf("%w: %w: %d of %d readers in StatefulSet %s are Ready",
+			portworkload.ErrVoterRolloutWaiting, portworkload.ErrPodNotReady, sts.Status.ReadyReplicas, in.ReadReplicas, sts.Name)
+	}
+	if !poolConverged(sts, in.ReadReplicas) || !portworkload.CurrentReplicasReady(sts) {
+		return fmt.Errorf("%w: StatefulSet %s has updated %d of %d readers", portworkload.ErrVoterRolloutWaiting, sts.Name, sts.Status.UpdatedReplicas, in.ReadReplicas)
 	}
 	if err := m.rollout.CheckReaderConfig(ctx, c, sts); err != nil {
 		return err
 	}
 	for ordinal := range in.ReadReplicas {
-		pod, err := resourceapply.ReadStatefulSetPod(ctx, m.reader, sts, fmt.Sprintf("%s-%d", sts.Name, ordinal))
-		if err != nil || !portworkload.ReadyWithPublishedConfig(sts, pod) {
-			return portworkload.ErrVoterRolloutWaiting
+		pod, err := m.readPublishedPod(ctx, sts, fmt.Sprintf("%s-%d", sts.Name, ordinal))
+		if err != nil {
+			return err
 		}
-		healthy, err := m.podHealthy(ctx, logger, c, pod.Name)
-		if err != nil || !healthy {
-			return portworkload.ErrVoterRolloutWaiting
+		if err := m.podHealthy(ctx, c, pod.Name); err != nil {
+			return portworkload.HoldVoterRollout(err)
 		}
-		current, err := resourceapply.ReadStatefulSetPod(ctx, m.reader, sts, pod.Name)
-		if err != nil || current.UID != pod.UID || !portworkload.ReadyWithPublishedConfig(sts, current) {
-			return portworkload.ErrVoterRolloutWaiting
+		current, err := m.readPublishedPod(ctx, sts, pod.Name)
+		if err != nil {
+			return err
+		}
+		if current.UID != pod.UID {
+			return podReplaced(pod.Name)
 		}
 	}
 	current := &appsv1.StatefulSet{}
-	err := m.reader.Get(ctx, client.ObjectKeyFromObject(sts), current)
-	if err != nil || current.UID != sts.UID || current.ResourceVersion != sts.ResourceVersion {
-		return portworkload.ErrVoterRolloutWaiting
+	if err := m.reader.Get(ctx, client.ObjectKeyFromObject(sts), current); err != nil {
+		return portworkload.HoldVoterRollout(err)
+	}
+	if current.UID != sts.UID || current.ResourceVersion != sts.ResourceVersion {
+		return statefulSetChanged(sts.Name)
 	}
 	return nil
 }

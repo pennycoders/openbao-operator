@@ -164,7 +164,7 @@ func (m *Manager) publishPool(
 		if !portworkload.CurrentRollingRequest(cluster, &live) || !equality.Semantic.DeepEqual(live.Status.Upgrade, cluster.Status.Upgrade) ||
 			!ptr.Equal(cluster.Status.RollingPreparation(), live.Status.RollingPreparation()) ||
 			!spec.approvedTarget(&live, existing) {
-			return nil, portworkload.ErrVoterRolloutWaiting
+			return nil, fmt.Errorf("%w: the accepted upgrade changed before publication", portworkload.ErrVoterRolloutWaiting)
 		}
 	}
 	if spec.BeforePublish != nil {

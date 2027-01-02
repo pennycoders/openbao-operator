@@ -3,6 +3,7 @@ package rolling
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -48,14 +49,29 @@ func readinessSeconds(voters, readers int32, probes *openbaov1alpha1.ProbeConfig
 	return min(seconds*pods, upgrade.MaxRollingReadinessSeconds)
 }
 
-func podReadyTimeout(podName string, in *openbaov1alpha1.RollingUpgradeInputs) upgradeTimeoutSpec {
-	deadline := rollingReadinessDeadline(in)
-	return upgradeTimeoutSpec{
-		Deadline: deadline,
-		Reason:   upgrade.ReasonPodNotReady,
-		Message:  fmt.Sprintf(upgrade.MessagePodNotReady, podName, deadline),
-		Error:    fmt.Sprintf("pod %s did not become ready within %v", podName, deadline),
+// errDeadlinePassed refuses further changes. It does not explain the delay.
+var errDeadlinePassed = fmt.Errorf("%w: the readiness deadline has passed", portworkload.ErrVoterRolloutWaiting)
+
+func rollingDeadlinePassed(p *openbaov1alpha1.UpgradeProgress) bool {
+	return p.StartedAt != nil && time.Since(p.StartedAt.Time) > rollingReadinessDeadline(p.Inputs)
+}
+
+// The failure names the check that held the last pass. That check can be a
+// Pod, a reader pool, Raft or a changed request.
+func failExpiredUpgrade(c *openbaov1alpha1.OpenBaoCluster, cause error) error {
+	p := c.Status.Upgrade
+	message := fmt.Sprintf(upgrade.MessageUpgradeTimeout, rollingReadinessDeadline(p.Inputs), p.CurrentPartition, p.Inputs.Replicas)
+	if cause != nil && !errors.Is(cause, errDeadlinePassed) {
+		prefixes := strings.NewReplacer(portworkload.ErrVoterRolloutWaiting.Error()+": ", "", errRolloutRetry.Error()+": ", "")
+		message += ": " + prefixes.Replace(cause.Error())
 	}
+	reason := upgrade.ReasonUpgradeTimeout
+	if errors.Is(cause, portworkload.ErrPodNotReady) {
+		reason = upgrade.ReasonPodNotReady
+	}
+	core.SetUpgradeFailed(&c.Status, reason, message)
+	// The cause can be retryable, but the expired attempt is not.
+	return errors.New(message)
 }
 
 func stepDownTimeout(podName string) upgradeTimeoutSpec {

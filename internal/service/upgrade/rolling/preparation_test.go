@@ -371,7 +371,9 @@ func TestRefreshBeforePublicationFencesOutstandingWrite(t *testing.T) {
 	outstanding.Spec.Template.Spec.NodeSelector = map[string]string{"outdated": "true"}
 	require.True(t, apierrors.IsConflict(m.client.Update(ctx, outstanding)))
 	next.TransitionHash = "different-image"
-	require.False(t, m.WithCandidate(next).sameTransition(c))
+	err = m.WithCandidate(next).requireSameTransition(c)
+	require.ErrorIs(t, err, portworkload.ErrVoterRolloutWaiting)
+	require.ErrorContains(t, err, "differs from the accepted upgrade")
 	sts.Spec.Template.Spec.NodeSelector = map[string]string{"published": "true"}
 	require.NoError(t, m.client.Update(ctx, sts))
 	original.VoterTarget, err = portworkload.RollingTarget(sts)

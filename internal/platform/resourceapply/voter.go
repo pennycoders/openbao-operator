@@ -19,6 +19,9 @@ import (
 func ReadStatefulSetPod(ctx context.Context, reader client.Reader, sts *appsv1.StatefulSet, name string) (*corev1.Pod, error) {
 	pod := &corev1.Pod{}
 	if err := reader.Get(ctx, client.ObjectKey{Namespace: sts.Namespace, Name: name}, pod); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: %w", portworkload.ErrPodNotReady, err)
+		}
 		return nil, err
 	}
 	if pod.UID == "" || !resourceownership.IsStatefulSetPod(pod, sts) {

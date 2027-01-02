@@ -45,8 +45,13 @@ const (
 	// ReasonStepDownFailed indicates a leader step-down operation failed.
 	ReasonStepDownFailed = "StepDownFailed"
 
-	// ReasonPodNotReady indicates a pod failed to become ready within timeout.
+	// ReasonPodNotReady indicates that a server Pod was not Ready when the
+	// upgrade reached its deadline.
 	ReasonPodNotReady = "PodNotReady"
+
+	// ReasonUpgradeTimeout indicates that the upgrade reached its deadline
+	// while another check was holding it.
+	ReasonUpgradeTimeout = "UpgradeTimeout"
 
 	// ReasonPreUpgradeBackupFailed indicates the pre-upgrade backup failed.
 	ReasonPreUpgradeBackupFailed = "PreUpgradeBackupFailed"
@@ -86,7 +91,7 @@ const (
 	MessageUpgradeComplete            = "Upgrade from %s to %s finished successfully"
 	MessageUpgradeFailed              = "Upgrade failed: %s"
 	MessageStepDownTimeout            = "Leader step-down timed out for pod %s"
-	MessagePodNotReady                = "Pod %s failed to become ready within %v"
+	MessageUpgradeTimeout             = "Upgrade did not finish within %v (%d of %d voters remaining)"
 	MessageDowngradeBlocked           = "downgrade from %s to %s is not supported"
 	MessageInvalidVersion             = "invalid target version %q"
 	MessageInvalidImageReference      = "invalid spec.image %q"

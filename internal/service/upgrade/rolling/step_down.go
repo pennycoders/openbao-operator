@@ -1,6 +1,8 @@
 package rolling
 
 import (
+	"fmt"
+
 	"github.com/go-logr/logr"
 	portworkload "github.com/kubebao/openbao-operator/internal/port/workload"
 	"github.com/kubebao/openbao-operator/internal/service/upgrade/core"
@@ -27,7 +29,7 @@ func permitStepDown(logger logr.Logger, c *api.OpenBaoCluster, leader string) er
 		core.SetStepDownRequested(&c.Status)
 		metricsFor(c).IncrementStepDownTotal()
 		logStepDown(logger, c, logging.EventStepDownStarted, leader)
-		return portworkload.ErrVoterRolloutWaiting
+		return fmt.Errorf("%w: recorded the step-down deadline for leader %s", portworkload.ErrVoterRolloutWaiting, leader)
 	}
 	if err := failUpgradeIfTimestampTimeout(c, started, stepDownTimeout(leader)); err != nil {
 		metricsFor(c).IncrementStepDownFailures()

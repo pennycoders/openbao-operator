@@ -38,6 +38,8 @@
 //   - Never overwrite recorded progress that this pass did not read.
 //   - A short API error is not a failed upgrade. Retry until the readiness
 //     deadline.
+//   - Give every wait a reason. After the deadline, the last pass cannot
+//     replace a voter. It repeats the checks and records the reason in the failure.
 //   - Retry a failed upgrade only for a new request token. If voters already
 //     changed, finish it at its own target version. Never downgrade.
 package rolling

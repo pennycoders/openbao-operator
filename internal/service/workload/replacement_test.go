@@ -80,6 +80,8 @@ func TestSelectReplacementWaitsForPublishedVoter(t *testing.T) {
 		t.Helper()
 		target, _, err := m.selectReplacement(ctx, logr.Discard(), c, sts, &portworkload.VoterRollout{})
 		require.ErrorIs(t, err, portworkload.ErrVoterRolloutWaiting)
+		require.ErrorIs(t, err, portworkload.ErrPodNotReady)
+		require.ErrorContains(t, err, "bao-0")
 		require.Nil(t, target)
 	}
 	wait()
@@ -224,6 +226,33 @@ func TestUnreadyReplacementAllowsCorrectionWithoutAnotherDelete(t *testing.T) {
 	spec := StatefulSetSpec{Pool: constants.LabelValueOpenBaoWorkloadPoolVoter, Replicas: *sts.Spec.Replicas}
 	require.NoError(t, m.prepareOnDelete(ctx, c, spec, sts, desired, ""))
 	require.NotEqual(t, sts.Annotations[constants.AnnotationVoterRolloutPending], desired.Annotations[constants.AnnotationVoterRolloutPending])
+}
+
+// The upgrade deadline can pass in the same pass that retires a delete.
+func TestRetiredDeleteNamesTheUnreadyReplacement(t *testing.T) {
+	for _, ready := range []corev1.ConditionStatus{corev1.ConditionFalse, corev1.ConditionTrue} {
+		t.Run(string(ready), func(t *testing.T) {
+			ctx := t.Context()
+			m, c, sts, _ := setupReplacement(t)
+			pod := &corev1.Pod{}
+			require.NoError(t, m.reader.Get(ctx, client.ObjectKey{Namespace: c.Namespace, Name: "bao-1"}, pod))
+			pod.Status.Conditions[0].Status = ready
+			require.NoError(t, m.client.Status().Update(ctx, pod))
+			sts.Annotations[constants.AnnotationVoterReplacement] = "deleted"
+			require.NoError(t, m.client.Update(ctx, sts))
+
+			err := m.reconcileReplacementPin(ctx, sts, &portworkload.VoterRollout{})
+			require.ErrorIs(t, err, portworkload.ErrVoterRolloutWaiting)
+			require.NoError(t, m.reader.Get(ctx, client.ObjectKeyFromObject(sts), sts))
+			require.Empty(t, sts.Annotations[constants.AnnotationVoterReplacement])
+			if ready == corev1.ConditionTrue {
+				require.NotErrorIs(t, err, portworkload.ErrPodNotReady)
+				return
+			}
+			require.ErrorIs(t, err, portworkload.ErrPodNotReady)
+			require.ErrorContains(t, err, "bao-1")
+		})
+	}
 }
 
 func TestOrdinaryRolloutRechecksLiveAuthority(t *testing.T) {

@@ -23,10 +23,16 @@ import (
 // The caller supplies the live operation check, including the reader gate.
 func (m *Manager) RollVoters(ctx context.Context, logger logr.Logger, c *api.OpenBaoCluster, sts *appsv1.StatefulSet, authorize portworkload.AuthorizeVoterRollout) (portworkload.VoterRollout, error) {
 	var result portworkload.VoterRollout
-	if !portworkload.RepairAllowed(c) || !observedVoterRevision(sts) || sts.DeletionTimestamp != nil ||
+	if !portworkload.RepairAllowed(c) {
+		return result, fmt.Errorf("%w: the cluster is paused, uninitialized, terminating, restoring or in break glass", portworkload.ErrVoterRolloutWaiting)
+	}
+	if !observedVoterRevision(sts) {
+		return result, fmt.Errorf("%w: Kubernetes has not observed the published template of StatefulSet %s", portworkload.ErrVoterRolloutWaiting, sts.Name)
+	}
+	if sts.DeletionTimestamp != nil ||
 		sts.Spec.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType || sts.UID == "" || sts.ResourceVersion == "" ||
 		sts.Name != portworkload.StableVoterStatefulSetName(c) || !resourceownership.HasExactControllerOwnerReference(sts, c, api.GroupVersion.WithKind("OpenBaoCluster")) {
-		return result, portworkload.ErrVoterRolloutWaiting
+		return result, fmt.Errorf("%w: StatefulSet %s is not the cluster's serving voter pool with OnDelete updates", portworkload.ErrVoterRolloutWaiting, sts.Name)
 	}
 	if err := (StatefulSetSpec{Pool: constants.LabelValueOpenBaoWorkloadPoolVoter}).RequireBoundPool(c, sts); err != nil {
 		return result, err
@@ -44,7 +50,10 @@ func (m *Manager) RollVoters(ctx context.Context, logger logr.Logger, c *api.Ope
 				return result, fmt.Errorf("%w: leader step-down unavailable", portworkload.ErrVoterRolloutWaiting)
 			}
 			request, err = m.leaders.PrepareVoterStepDown(ctx, c, target.Name)
-			if err != nil || request == nil {
+			if err != nil {
+				return result, portworkload.HoldVoterRollout(err)
+			}
+			if request == nil {
 				return result, fmt.Errorf("%w: recheck leadership of %s", portworkload.ErrVoterRolloutWaiting, target.Name)
 			}
 		}
@@ -63,9 +72,8 @@ func (m *Manager) RollVoters(ctx context.Context, logger logr.Logger, c *api.Ope
 		result.Converged = portworkload.CurrentReplicasReady(sts) && len(result.Completed) == int(*sts.Spec.Replicas)
 		return result, nil
 	}
-	live, err := resourceapply.ReadStatefulSetPod(ctx, m.reader, sts, target.Name)
-	if err != nil || live.UID != target.UID || live.ResourceVersion != target.ResourceVersion || live.DeletionTimestamp != nil {
-		return result, portworkload.ErrVoterRolloutWaiting
+	if err := m.confirmPod(ctx, sts, target); err != nil {
+		return result, err
 	}
 	if leader {
 		// Consume this observation even when the reply is lost. A new
@@ -100,13 +108,22 @@ func (m *Manager) confirmRollout(ctx context.Context, c *api.OpenBaoCluster, sts
 		return err
 	}
 	for i := range result.Pods {
-		pod := &result.Pods[i]
-		current, err := resourceapply.ReadStatefulSetPod(ctx, m.reader, sts, pod.Name)
-		if err != nil || current.UID != pod.UID || current.ResourceVersion != pod.ResourceVersion || current.DeletionTimestamp != nil {
-			return portworkload.ErrVoterRolloutWaiting
+		if err := m.confirmPod(ctx, sts, &result.Pods[i]); err != nil {
+			return err
 		}
 	}
 	return m.confirmPoolSnapshot(ctx, sts)
+}
+
+func (m *Manager) confirmPod(ctx context.Context, sts *appsv1.StatefulSet, observed *corev1.Pod) error {
+	live, err := resourceapply.ReadStatefulSetPod(ctx, m.reader, sts, observed.Name)
+	if err != nil {
+		return portworkload.HoldVoterRollout(err)
+	}
+	if live.UID != observed.UID || live.ResourceVersion != observed.ResourceVersion || live.DeletionTimestamp != nil {
+		return fmt.Errorf("%w: voter Pod %s changed during the rollout checks", portworkload.ErrVoterRolloutWaiting, observed.Name)
+	}
+	return nil
 }
 
 // Observe every ordinal before retiring a delete. A new Pod can need a
@@ -117,10 +134,10 @@ func (m *Manager) reconcileReplacementPin(ctx context.Context, sts *appsv1.State
 	for ordinal := range *sts.Spec.Replicas {
 		pod, err := resourceapply.ReadStatefulSetPod(ctx, m.reader, sts, fmt.Sprintf("%s-%d", sts.Name, ordinal))
 		if err != nil {
-			return fmt.Errorf("%w: %w", portworkload.ErrVoterRolloutWaiting, err)
+			return portworkload.HoldVoterRollout(err)
 		}
 		if pod.DeletionTimestamp != nil || pod.Labels[appsv1.StatefulSetRevisionLabel] == "" {
-			return portworkload.ErrVoterRolloutWaiting
+			return portworkload.WaitForPod(pod.Name)
 		}
 		found = found || string(pod.UID) == pin
 		result.Pods = append(result.Pods, *pod)
@@ -129,7 +146,13 @@ func (m *Manager) reconcileReplacementPin(ctx context.Context, sts *appsv1.State
 		if err := m.pinReplacement(ctx, sts, ""); err != nil {
 			return err
 		}
-		return portworkload.ErrVoterRolloutWaiting
+		// The replacement is usually still starting in the pass that clears the pin.
+		for i := range result.Pods {
+			if !portworkload.PodReady(&result.Pods[i]) {
+				return portworkload.WaitForPod(result.Pods[i].Name)
+			}
+		}
+		return fmt.Errorf("%w: recheck the voters after a replacement", portworkload.ErrVoterRolloutWaiting)
 	}
 	return nil
 }
@@ -144,8 +167,11 @@ func (m *Manager) selectReplacement(ctx context.Context, logger logr.Logger, c *
 	for ordinal := *sts.Spec.Replicas - 1; ordinal >= 0; ordinal-- {
 		pod := &result.Pods[ordinal]
 		if pod.Labels[appsv1.StatefulSetRevisionLabel] == sts.Status.UpdateRevision {
-			if string(pod.UID) == pin || !portworkload.ReadyWithPublishedConfig(sts, pod) {
-				return nil, false, portworkload.ErrVoterRolloutWaiting
+			if err := portworkload.RequireReadyWithPublishedConfig(sts, pod); err != nil {
+				return nil, false, err
+			}
+			if string(pod.UID) == pin {
+				return nil, false, fmt.Errorf("%w: voter Pod %s is selected for replacement on the published revision", portworkload.ErrVoterRolloutWaiting, pod.Name)
 			}
 			result.Completed = append(result.Completed, ordinal)
 			continue
@@ -155,7 +181,7 @@ func (m *Manager) selectReplacement(ctx context.Context, logger logr.Logger, c *
 		}
 		if PodReadiness(pod) != corev1.ConditionTrue {
 			if unavailable != nil {
-				return nil, false, portworkload.ErrVoterRolloutWaiting
+				return nil, false, portworkload.WaitForPod(unavailable.Name + " and " + pod.Name)
 			}
 			unavailable = pod
 		}
@@ -168,10 +194,13 @@ func (m *Manager) selectReplacement(ctx context.Context, logger logr.Logger, c *
 		return stale[0], false, nil
 	}
 	if m.raftMembership == nil {
-		return nil, false, portworkload.ErrVoterRolloutWaiting
+		return nil, false, fmt.Errorf("%w: Raft membership is unavailable", portworkload.ErrVoterRolloutWaiting)
 	}
 	membership, err := m.raftMembership.ReadRaftConfiguration(ctx, logger, c)
-	if err != nil || membership == nil {
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: cannot determine Raft leadership: %w", portworkload.ErrVoterRolloutWaiting, err)
+	}
+	if membership == nil {
 		return nil, false, fmt.Errorf("%w: cannot determine Raft leadership", portworkload.ErrVoterRolloutWaiting)
 	}
 	if pending != nil {
@@ -206,7 +235,7 @@ func (m *Manager) CheckReaderConfig(ctx context.Context, c *api.OpenBaoCluster, 
 		return err
 	}
 	if state != mountVerified {
-		return portworkload.ErrVoterRolloutWaiting
+		return fmt.Errorf("%w: the mounted configuration of StatefulSet %s is not verified", portworkload.ErrVoterRolloutWaiting, sts.Name)
 	}
 	return nil
 }

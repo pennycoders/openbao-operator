@@ -134,7 +134,7 @@ func (m *Manager) rollOrdinary(ctx context.Context, logger logr.Logger, c *api.O
 		}
 		if !portworkload.CurrentRollingRequest(c, live) || !live.Status.Initialized || live.Status.Upgrade != nil || live.Status.RollingPreparation() != nil || live.Status.OperationLock != nil ||
 			!resourceownership.HasOwnerProof(sts, live) {
-			return portworkload.ErrVoterRolloutWaiting
+			return fmt.Errorf("%w: the cluster or its operation changed during the rollout checks", portworkload.ErrVoterRolloutWaiting)
 		}
 		return nil
 	}

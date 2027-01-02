@@ -2,6 +2,7 @@ package rolling
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -46,7 +47,7 @@ func (m *Manager) rollPublishedVoters(ctx context.Context, logger logr.Logger, c
 	if sts.Annotations[constants.AnnotationVoterTemplateVersion] != c.Status.Upgrade.TargetVersion ||
 		portworkload.OpenBaoContainerImage(&sts.Spec.Template.Spec) != in.ResolvedImage ||
 		portworkload.ConfigInitContainerImage(&sts.Spec.Template.Spec) != in.ResolvedInitImage {
-		return portworkload.VoterRollout{}, portworkload.ErrVoterRolloutWaiting
+		return portworkload.VoterRollout{}, fmt.Errorf("%w: StatefulSet %s does not have the accepted version and images", portworkload.ErrVoterRolloutWaiting, sts.Name)
 	}
 	result, err := m.rollout.RollVoters(ctx, logger, c, sts, func(leader string) error {
 		if err := authorize(); err != nil || leader == "" {
@@ -54,6 +55,12 @@ func (m *Manager) rollPublishedVoters(ctx context.Context, logger logr.Logger, c
 		}
 		return permitStepDown(logger, c, leader)
 	})
+	if errors.Is(err, errDeadlinePassed) && len(result.Completed) == int(in.Replicas) {
+		// Only the final health check remains, so it can explain the delay.
+		if unhealthy := m.poolHealthy(ctx, c, sts, result.Pods); unhealthy != nil {
+			err = unhealthy
+		}
+	}
 	if err != nil {
 		return portworkload.VoterRollout{}, err
 	}
@@ -91,42 +98,59 @@ func (m *Manager) verifyVoterProgress(ctx context.Context, logger logr.Logger, c
 		return false, nil
 	}
 	pods := result.Pods
-	if ready, err := m.poolHealthy(ctx, logger, c, sts, pods); err != nil || !ready {
+	if err := m.poolHealthy(ctx, c, sts, pods); err != nil {
 		return false, err
 	}
 	// The API probes can span another replacement. Confirm the same UIDs.
 	for i := range pods {
-		pod, err := resourceapply.ReadStatefulSetPod(ctx, m.reader, sts, pods[i].Name)
-		if err != nil || pod.UID != pods[i].UID || !portworkload.ReadyWithPublishedConfig(sts, pod) {
-			return false, portworkload.ErrVoterRolloutWaiting
+		pod, err := m.readPublishedPod(ctx, sts, pods[i].Name)
+		if err != nil {
+			return false, err
+		}
+		if pod.UID != pods[i].UID {
+			return false, podReplaced(pod.Name)
 		}
 	}
 	current, _, err := m.getVoterRolloutStatefulSet(ctx, c)
-	if err != nil || current.UID != sts.UID || current.ResourceVersion != sts.ResourceVersion {
-		return false, portworkload.ErrVoterRolloutWaiting
+	if err != nil {
+		return false, portworkload.HoldVoterRollout(err)
+	}
+	if current.UID != sts.UID || current.ResourceVersion != sts.ResourceVersion {
+		return false, statefulSetChanged(sts.Name)
 	}
 	return true, nil
 }
 
-func (m *Manager) poolHealthy(ctx context.Context, logger logr.Logger, cluster *api.OpenBaoCluster,
-	sts *appsv1.StatefulSet, pods []corev1.Pod,
-) (bool, error) {
+func (m *Manager) readPublishedPod(ctx context.Context, sts *appsv1.StatefulSet, name string) (*corev1.Pod, error) {
+	pod, err := resourceapply.ReadStatefulSetPod(ctx, m.reader, sts, name)
+	if err != nil {
+		return nil, portworkload.HoldVoterRollout(err)
+	}
+	return pod, portworkload.RequireReadyWithPublishedConfig(sts, pod)
+}
+
+func podReplaced(name string) error {
+	return fmt.Errorf("%w: Pod %s was replaced during the health checks", portworkload.ErrVoterRolloutWaiting, name)
+}
+
+func statefulSetChanged(name string) error {
+	return fmt.Errorf("%w: StatefulSet %s changed during the health checks", portworkload.ErrVoterRolloutWaiting, name)
+}
+
+func (m *Manager) poolHealthy(ctx context.Context, cluster *api.OpenBaoCluster, sts *appsv1.StatefulSet, pods []corev1.Pod) error {
 	if len(pods) != int(*sts.Spec.Replicas) {
-		logger.Info("Waiting for the expected number of Pods", "statefulSet", sts.Name, "observed", len(pods), "expected", *sts.Spec.Replicas)
-		return false, nil
+		return fmt.Errorf("%w: observed %d of %d Pods in StatefulSet %s", portworkload.ErrVoterRolloutWaiting, len(pods), *sts.Spec.Replicas, sts.Name)
 	}
 	for i := range pods {
 		pod := &pods[i]
 		if pod.UID == "" || !resourceownership.IsStatefulSetPod(pod, sts) || !portworkload.ReadyOnPublication(sts, pod) {
-			logger.Info("Waiting for a Ready Pod on the published revision", "statefulSet", sts.Name, "pod", pod.Name, "revision", sts.Status.UpdateRevision)
-			return false, nil
+			return fmt.Errorf("%w: Pod %s is not Ready on the published revision", portworkload.ErrVoterRolloutWaiting, pod.Name)
 		}
-		healthy, err := m.podHealthy(ctx, logger, cluster, pod.Name)
-		if err != nil || !healthy {
-			return false, err
+		if err := m.podHealthy(ctx, cluster, pod.Name); err != nil {
+			return err
 		}
 	}
-	return true, nil
+	return nil
 }
 
 // Use the replacement's own timestamps so a controller restart does not

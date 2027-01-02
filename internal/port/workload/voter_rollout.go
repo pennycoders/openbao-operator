@@ -73,7 +73,24 @@ func CurrentRollingRequest(cluster, live *openbaov1alpha1.OpenBaoCluster) bool {
 }
 
 // ErrVoterRolloutWaiting defers the next disruption until the safety checks pass.
+// Wrap it with the check that is waiting. The log and a failed upgrade report that text.
 var ErrVoterRolloutWaiting = errors.New("waiting for Raft voter rollout safety")
+
+// ErrPodNotReady marks a wait for a server Pod that is missing, terminating or not Ready.
+var ErrPodNotReady = errors.New("server Pod is not Ready")
+
+// WaitForPod names the Pod that holds the rollout.
+func WaitForPod(name string) error {
+	return fmt.Errorf("%w: %w: %s", ErrVoterRolloutWaiting, ErrPodNotReady, name)
+}
+
+// HoldVoterRollout turns a failed check into a wait and keeps its cause.
+func HoldVoterRollout(err error) error {
+	if errors.Is(err, ErrVoterRolloutWaiting) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrVoterRolloutWaiting, err)
+}
 
 // ErrVoterTemplateRolloutPending defers a new template until the current rollout finishes.
 var ErrVoterTemplateRolloutPending = errors.New("current voter rollout must finish before changing its template")

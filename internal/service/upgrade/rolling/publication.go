@@ -3,7 +3,6 @@ package rolling
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
@@ -51,7 +50,7 @@ func (m *Manager) transitionInputs(c *api.OpenBaoCluster) (*api.RollingUpgradeIn
 	n := m.candidate
 	if n == nil || n.PublishVoters == nil || n.Voters == nil || n.Voters.UID == "" || n.VoterTarget == "" || n.TransitionHash == "" ||
 		n.ResolvedImage == "" || n.ResolvedInitImage == "" || n.Voters.Spec.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType {
-		return nil, portworkload.ErrVoterRolloutWaiting
+		return nil, fmt.Errorf("%w: the workload has not prepared the voter publication", portworkload.ErrVoterRolloutWaiting)
 	}
 	replicas, err := portworkload.VoterReplicaCount(n.Voters)
 	if err != nil {
@@ -67,12 +66,12 @@ func (m *Manager) transitionInputs(c *api.OpenBaoCluster) (*api.RollingUpgradeIn
 	in.ReadinessSeconds = readinessSeconds(in.Replicas, in.ReadReplicas, c.Spec.Probes)
 	if in.ReadReplicas > 0 {
 		if n.ReaderTarget == "" || n.PublishReaders == nil {
-			return nil, portworkload.ErrVoterRolloutWaiting
+			return nil, fmt.Errorf("%w: the workload has not prepared the reader publication", portworkload.ErrVoterRolloutWaiting)
 		}
 		in.ReaderTarget = n.ReaderTarget
 		if n.Readers != nil {
 			if !portworkload.IsReaderSet(c, n.Readers) || n.Readers.Spec.UpdateStrategy.Type != appsv1.RollingUpdateStatefulSetStrategyType {
-				return nil, portworkload.ErrVoterRolloutWaiting
+				return nil, fmt.Errorf("%w: StatefulSet %s is not a reader pool with rolling updates", portworkload.ErrVoterRolloutWaiting, n.Readers.Name)
 			}
 			in.ReaderUID = string(n.Readers.UID)
 			in.ReaderSource, err = portworkload.RollingTarget(n.Readers)
@@ -119,14 +118,23 @@ func (m *Manager) commitExecution(ctx context.Context, cluster *api.OpenBaoClust
 	return confirmSnapshotCheckpoint(&cluster.Status, next.PreUpgradeSnapshotJobName)
 }
 
-func (m *Manager) sameTransition(c *api.OpenBaoCluster) bool {
+func (m *Manager) requireSameTransition(c *api.OpenBaoCluster) error {
 	in, n := portworkload.Transition(c), m.candidate
 	policy, err := recoveryPolicy(c.Spec.Backup)
-	if err != nil || in.SnapshotUID != "" && policy != "" && policy != in.SnapshotPolicy || in.SnapshotUID == "" && c.Spec.Upgrade != nil && c.Spec.Upgrade.PreUpgradeSnapshot {
-		return false
+	switch {
+	case err != nil:
+		return portworkload.HoldVoterRollout(err)
+	case in.SnapshotUID != "" && policy != "" && policy != in.SnapshotPolicy:
+		return fmt.Errorf("%w: the backup settings differ from the accepted snapshot", portworkload.ErrVoterRolloutWaiting)
+	case in.SnapshotUID == "" && c.Spec.Upgrade != nil && c.Spec.Upgrade.PreUpgradeSnapshot:
+		return fmt.Errorf("%w: the request now requires a snapshot, but this upgrade started without one", portworkload.ErrVoterRolloutWaiting)
+	case n == nil || n.PublishVoters == nil || n.VoterTarget == "":
+		return fmt.Errorf("%w: the workload has not prepared the voter publication", portworkload.ErrVoterRolloutWaiting)
+	case n.TransitionHash != in.TransitionHash || n.ReaderTarget != in.ReaderTarget ||
+		n.ResolvedImage != in.ResolvedImage || n.ResolvedInitImage != in.ResolvedInitImage:
+		return fmt.Errorf("%w: the prepared workload differs from the accepted upgrade", portworkload.ErrVoterRolloutWaiting)
 	}
-	return n != nil && n.PublishVoters != nil && n.TransitionHash == in.TransitionHash && n.ReaderTarget == in.ReaderTarget &&
-		n.ResolvedImage == in.ResolvedImage && n.ResolvedInitImage == in.ResolvedInitImage && n.VoterTarget != ""
+	return nil
 }
 
 // A timed-out apply may still commit after a read of the serving template.
@@ -168,9 +176,15 @@ func (m *Manager) liveAuthorization(ctx context.Context, c *api.OpenBaoCluster) 
 	if err != nil {
 		return nil, err
 	}
-	if !core.IsUpgradeOperationLockHeldByUs(live.Status.OperationLock) || !live.Status.Initialized || live.Status.Upgrade.Failed() ||
-		live.Status.Upgrade.CompletedAt != nil || time.Since(live.Status.Upgrade.StartedAt.Time) > rollingReadinessDeadline(live.Status.Upgrade.Inputs) {
-		return nil, portworkload.ErrVoterRolloutWaiting
+	switch p := live.Status.Upgrade; {
+	case !core.IsUpgradeOperationLockHeldByUs(live.Status.OperationLock):
+		return nil, fmt.Errorf("%w: the upgrade does not hold the operation lock", portworkload.ErrVoterRolloutWaiting)
+	case !live.Status.Initialized:
+		return nil, fmt.Errorf("%w: the cluster is not initialized", portworkload.ErrVoterRolloutWaiting)
+	case p.Failed() || p.CompletedAt != nil:
+		return nil, fmt.Errorf("%w: the upgrade attempt has ended", portworkload.ErrVoterRolloutWaiting)
+	case rollingDeadlinePassed(p):
+		return nil, errDeadlinePassed
 	}
 	return live, nil
 }

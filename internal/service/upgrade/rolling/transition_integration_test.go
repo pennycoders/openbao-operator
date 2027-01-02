@@ -393,10 +393,11 @@ func TestRollingTimeoutAndRetry(t *testing.T) {
 	recorder = events.NewFakeRecorder(4)
 	failures := func() float64 { return lifecycleMetric(t, "openbao_upgrade_failure_total", c.Namespace) }
 	before := failures()
-	require.ErrorContains(t, reconcile(), "did not become ready within 20m")
+	require.ErrorContains(t, reconcile(), "did not finish within 20m")
 	require.NotNil(t, c.Status.Upgrade.Failure)
 	require.Equal(t, upgrade.ReasonPodNotReady, c.Status.Upgrade.Failure.Reason)
 	require.Contains(t, c.Status.Upgrade.Failure.Message, "20m")
+	require.Contains(t, c.Status.Upgrade.Failure.Message, "server Pod is not Ready: "+key.Name)
 	expectEventContains(t, recorder, corev1.EventTypeWarning, upgrade.ReasonPodNotReady)
 	require.NoError(t, reconcile())
 	require.Empty(t, recorder.Events)

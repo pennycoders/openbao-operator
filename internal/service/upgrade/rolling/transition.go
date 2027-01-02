@@ -27,14 +27,15 @@ func (m *Manager) reconcileTransition(ctx context.Context, logger logr.Logger, c
 		return wait, rollingAttemptChanged()
 	}
 	before := p.DeepCopy()
-	timeout := podReadyTimeout(portworkload.StableVoterStatefulSetName(c), p.Inputs)
-	if err := failUpgradeIfTimestampTimeout(c, p.StartedAt, timeout); err != nil {
-		m.recordUpgradeFailure(ctx, logger, c, before, upgrade.ReasonPodNotReady, err.Error(), "Failed to persist rollout timeout")
-		return wait, err
-	}
+	expired := rollingDeadlinePassed(p)
 	result, err := m.advanceTransition(ctx, logger, c)
+	if expired && !p.Failed() {
+		// liveAuthorization refused every disruption in this pass. Its checks
+		// still found what the upgrade was waiting for.
+		err = failExpiredUpgrade(c, err)
+	}
 	if p.Failed() {
-		m.recordUpgradeFailure(ctx, logger, c, before, p.Failure.Reason, p.Failure.Message, "Failed to persist step-down failure")
+		m.recordUpgradeFailure(ctx, logger, c, before, p.Failure.Reason, p.Failure.Message, "Failed to persist upgrade failure")
 		return wait, err
 	}
 	if err != nil && !errors.Is(err, portworkload.ErrVoterRolloutWaiting) && !retryUpgradeStep(err) {
@@ -67,7 +68,7 @@ func (m *Manager) advanceTransition(ctx context.Context, logger logr.Logger, c *
 	}
 	if string(sts.UID) != in.VoterUID || sts.Spec.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType ||
 		!portworkload.InstalledPool(c, sts, constants.LabelValueOpenBaoWorkloadPoolVoter) {
-		return result, portworkload.ErrVoterRolloutWaiting
+		return result, fmt.Errorf("%w: StatefulSet %s is not the accepted voter pool with OnDelete updates", portworkload.ErrVoterRolloutWaiting, sts.Name)
 	}
 	actual, err := portworkload.RollingTarget(sts)
 	if err != nil {
@@ -78,18 +79,21 @@ func (m *Manager) advanceTransition(ctx context.Context, logger logr.Logger, c *
 	// proves publication, but cannot authorize a disruption under a
 	// verification policy that this pass has not satisfied.
 	if published && (portsecurity.IsMainImageVerificationEnabled(c) || portsecurity.IsOperatorImageVerificationEnabled(c)) && !m.candidate.ImagePolicyAllowsPublication(c) {
-		return result, portworkload.ErrVoterRolloutWaiting
+		return result, fmt.Errorf("%w: this pass has not verified the accepted images", portworkload.ErrVoterRolloutWaiting)
 	}
 	if !published {
-		if actual != in.VoterSource || !m.sameTransition(c) {
-			return result, portworkload.ErrVoterRolloutWaiting
+		if actual != in.VoterSource {
+			return result, fmt.Errorf("%w: StatefulSet %s has a template that this upgrade did not publish", portworkload.ErrVoterRolloutWaiting, sts.Name)
+		}
+		if err := m.requireSameTransition(c); err != nil {
+			return result, err
 		}
 		if in.VoterTarget != m.candidate.VoterTarget || in.VoterFence != sts.Annotations[constants.AnnotationPublicationFence] {
 			return result, m.refreshProposal(ctx, c, in, m.candidate.VoterTarget)
 		}
 	}
 	authorize := func() error {
-		if err := m.checkPublishedReaders(ctx, logger, c); err != nil {
+		if err := m.checkPublishedReaders(ctx, c); err != nil {
 			return err
 		}
 		_, err := m.liveAuthorization(ctx, c)
@@ -109,7 +113,7 @@ func (m *Manager) advanceTransition(ctx context.Context, logger logr.Logger, c *
 		_, err = m.candidate.PublishVoters(ctx, logger, live, authorize)
 		return result, err
 	}
-	if err := m.checkPublishedReaders(ctx, logger, c); err != nil {
+	if err := m.checkPublishedReaders(ctx, c); err != nil {
 		return result, err
 	}
 	return m.rollPublishedVoters(ctx, logger, c, sts, authorize)

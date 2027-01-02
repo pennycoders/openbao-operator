@@ -92,7 +92,7 @@ func (spec StatefulSetSpec) checkRollingTarget(cluster *openbaov1alpha1.OpenBaoC
 		return err
 	}
 	if observed != spec.RollingTarget || !spec.approvedTarget(cluster, existing) {
-		return fmt.Errorf("rolling preparation changed: %w", portworkload.ErrVoterRolloutWaiting)
+		return fmt.Errorf("%w: rolling preparation changed", portworkload.ErrVoterRolloutWaiting)
 	}
 	return nil
 }

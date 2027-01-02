@@ -23,16 +23,11 @@ func TestStartupBudgetExtendsRollingDeadline(t *testing.T) {
 	started := metav1.NewTime(time.Now().Add(-11 * time.Minute))
 	cluster.Status.Upgrade = &api.UpgradeProgress{Inputs: inputs, StartedAt: &started}
 	cluster.Spec.Probes = nil // A queued edit cannot shorten the accepted deadline.
-	timeout := podReadyTimeout(cluster.Name, cluster.Status.Upgrade.Inputs)
-	require.Equal(t, 20*time.Minute, timeout.Deadline)
-	require.NoError(t, failUpgradeIfTimestampTimeout(cluster, cluster.Status.Upgrade.StartedAt, timeout))
-	require.Nil(t, cluster.Status.Upgrade.Failure)
+	require.Equal(t, 20*time.Minute, rollingReadinessDeadline(cluster.Status.Upgrade.Inputs))
+	require.False(t, rollingDeadlinePassed(cluster.Status.Upgrade))
 
 	cluster.Status.Upgrade.StartedAt = &metav1.Time{Time: time.Now().Add(-21 * time.Minute)}
-	require.ErrorContains(t, failUpgradeIfTimestampTimeout(cluster, cluster.Status.Upgrade.StartedAt, timeout), "20m")
-	require.NotNil(t, cluster.Status.Upgrade.Failure)
-	require.Equal(t, upgrade.ReasonPodNotReady, cluster.Status.Upgrade.Failure.Reason)
-	require.Contains(t, cluster.Status.Upgrade.Failure.Message, "20m")
+	require.True(t, rollingDeadlinePassed(cluster.Status.Upgrade))
 }
 
 func TestRollingStartupBudgetCoversSequentialVoters(t *testing.T) {

@@ -42,10 +42,11 @@ func (m *Manager) prepareStart(ctx context.Context, logger logr.Logger, cluster 
 func (m *Manager) reconcileCandidateReadiness(ctx context.Context, logger logr.Logger, cluster *openbaov1alpha1.OpenBaoCluster) (bool, error) {
 	voters := m.candidate.Voters
 	if voters.Status.ObservedGeneration < voters.Generation || portworkload.ServingRevision(voters) == "" || voters.Status.UpdateRevision == "" {
+		logger.Info("Waiting for serving voters before upgrade", "reason", "Kubernetes has not observed the voter template")
 		return false, nil
 	}
 	if voters.Spec.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType {
-		return false, portworkload.ErrVoterRolloutWaiting
+		return false, fmt.Errorf("%w: StatefulSet %s does not use OnDelete updates", portworkload.ErrVoterRolloutWaiting, voters.Name)
 	}
 	if m.rollout == nil {
 		return false, fmt.Errorf("rollout manager is required before publication")

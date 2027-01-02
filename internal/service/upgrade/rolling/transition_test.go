@@ -57,7 +57,7 @@ func TestVoterRecheckDoesNotAdoptReaderPool(t *testing.T) {
 	require.NoError(t, err)
 	in.ReaderTarget = target
 
-	require.ErrorIs(t, m.checkPublishedReaders(ctx, logger, c), portworkload.ErrVoterRolloutWaiting)
+	require.ErrorIs(t, m.checkPublishedReaders(ctx, c), portworkload.ErrVoterRolloutWaiting)
 	require.Empty(t, in.ReaderUID)
 	require.ErrorIs(t, m.reconcileReaders(ctx, logger, c), portworkload.ErrVoterRolloutWaiting)
 	require.Equal(t, string(readers.UID), in.ReaderUID)
@@ -90,11 +90,11 @@ func TestReconcileRollingFailureReason(t *testing.T) {
 			old := c.Status.Upgrade.DeepCopy()
 			require.EqualValues(t, 600, old.Inputs.ReadinessSeconds)
 			_, err := m.Reconcile(ctx, testLogger(), c)
-			require.ErrorContains(t, err, "did not become ready within 10m")
+			require.ErrorContains(t, err, "did not finish within 10m")
 			require.NoError(t, m.reader.Get(ctx, key, c))
 			require.Equal(t, old.TargetVersion, c.Status.Upgrade.TargetVersion)
 			require.Equal(t, old.Inputs, c.Status.Upgrade.Inputs)
-			require.Equal(t, upgrade.ReasonPodNotReady, c.Status.Upgrade.Failure.Reason)
+			require.Equal(t, upgrade.ReasonUpgradeTimeout, c.Status.Upgrade.Failure.Reason)
 			require.True(t, core.IsUpgradeOperationLockHeldByUs(c.Status.OperationLock))
 
 			_, err = m.Reconcile(ctx, testLogger(), c)
